@@ -1,0 +1,14 @@
+[Unit]
+Description=Antenna rotor relay server
+After=network.target
+
+[Service]
+WorkingDirectory=/opt/rotor/server
+EnvironmentFile=/etc/rotor.env
+ExecStart=/usr/bin/node server.js
+Restart=always
+RestartSec=2
+User=root
+
+[Install]
+WantedBy=multi-user.target
