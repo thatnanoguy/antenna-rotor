@@ -1,31 +1,44 @@
-#define BLYNK_TEMPLATE_ID   "TMPL6JwBzJ0ZU"
-#define BLYNK_TEMPLATE_NAME "Antenna rotor"
-#define BLYNK_AUTH_TOKEN    "wKl32_-qicf9OgNBclc0tbQxyVLFM6RM"
+// Antenna rotor controller: talks to your own server over a WebSocket.
+// Needs the "WebSockets" library by Markus Sattler (Links2004) from the Library Manager,
+// plus MPU6050_light. The Blynk library is no longer used.
 
 #include <ESP8266WiFi.h>
-#include <BlynkSimpleEsp8266.h>
+#include <WebSocketsClient.h>
 #include <Wire.h>
 #include <MPU6050_light.h>
 #include <EEPROM.h>
 
-const char ssid[] = "Pixel_9660";
-const char pass[] = "pppoopoo";
+// ---- Fill these in ----
+const char WIFI_SSID[]   = "Umniah-evo-Home-9767";
+const char WIFI_PASS[]   = "QH5BTH3MB25";
+const char SERVER_HOST[] = "apoapsis.duckdns.org";   // or the Droplet's IP address
+const uint16_t SERVER_PORT = 80;
+const char ESP_KEY[]     = "pickakey";          // must match ESP_KEY on the server
+// -----------------------
 
 const float LIMIT_LOW  = 0.0;
 const float LIMIT_HIGH = 359.9;
-const int   CW_SIGN    = 1;   // 1 if clockwise INCREASES the angle; set to -1 if it decreases
+const int   CW_SIGN    = 1;   // 1 if clockwise INCREASES the angle; -1 if it decreases
 
 const int RUN = 12, LEFT = 13, RIGHT = 14;   // relays, active low
-const unsigned long COAST_MS = 500;          // keep measuring this long after stop
+const unsigned long COAST_MS        = 500;     // keep measuring this long after stop
+const unsigned long HOLD_TIMEOUT_MS = 500;     // stop if no "hold" message arrives for this long
+const unsigned long MAX_RUN_MS      = 90000;   // absolute limit for any single move
+const unsigned long SEND_MS         = 50;      // angle updates while moving (20 per second)
+
+enum { MODE_NONE = 0, MODE_HOLD = 1, MODE_AUTO = 2 };
 
 float angle = 0;          // saved heading, 0-360
 float scale = 1.0;        // tune: real_turn / reported_turn
 bool  measuring = false;
 int   dir = 0;            // -1 CCW, 0 stopped, 1 CW
-unsigned long lastUs, stopTime, runStart, lastSend;
+int   runMode = MODE_NONE;
+unsigned long lastUs, stopTime, runStart, lastSend, holdUntil;
 float biasSum = 0; int biasN = 0;
 
 MPU6050 mpu(Wire);
+WebSocketsClient ws;
+String wsPath;
 
 float savedAngle = -1000;   // what's currently stored in flash
 
@@ -36,6 +49,14 @@ void saveAngle() {
   EEPROM.commit();
   savedAngle = a;
 }
+
+void sendAngle() {
+  if (!ws.isConnected()) return;
+  String s = "a:";
+  s += String(constrain(angle, LIMIT_LOW, LIMIT_HIGH), 1);
+  ws.sendTXT(s);
+}
+
 // Reads the gyro and integrates ONLY while measuring
 void track() {
   mpu.update();
@@ -46,7 +67,7 @@ void track() {
   angle -= mpu.getGyroZ() * dt * scale;
 }
 
-void move(int d) {
+void move(int d, int mode = MODE_NONE) {
   if (d != 0) {
     int angleDir = d * CW_SIGN;   // +1 means this move increases the angle
     if (angleDir > 0 && angle >= LIMIT_HIGH) return;
@@ -67,19 +88,49 @@ void move(int d) {
   digitalWrite(RIGHT, d != 1);
   if (d != 0) { digitalWrite(RUN, LOW); runStart = millis(); }
   dir = d;
+  runMode = (d != 0) ? mode : MODE_NONE;
   if (d == 0) stopTime = millis();
 }
 
-BLYNK_WRITE(V1) { move(param.asInt() ? -1 : 0); }
-BLYNK_WRITE(V2) { move(param.asInt() ?  1 : 0); }
-BLYNK_WRITE(V3) { if (param.asInt()) move(0); }
-BLYNK_WRITE(V5) {
-  if (measuring) return;
-  angle = constrain(param.asFloat(), LIMIT_LOW, LIMIT_HIGH);
-  saveAngle();                     // <-- add
+// "hold" messages arrive every ~150 ms while a button is held down.
+void holdCmd(int d) {
+  holdUntil = millis() + HOLD_TIMEOUT_MS;
+  if (dir != d) move(d, MODE_HOLD);
+  else if (dir != 0) runMode = MODE_HOLD;
 }
-BLYNK_WRITE(V7) {
-  if (param.asInt()) move(-CW_SIGN);   // drive in the direction that DECREASES the angle
+
+void handleCommand(const String& c) {
+  if      (c == "hold:cw")  holdCmd(1);
+  else if (c == "hold:ccw") holdCmd(-1);
+  else if (c == "stop")     { if (dir != 0) move(0); }
+  else if (c == "home")     move(-CW_SIGN, MODE_AUTO);   // drive toward 0 until the limit stops it
+  else if (c.startsWith("set:") && !measuring) {
+    angle = constrain(c.substring(4).toFloat(), LIMIT_LOW, LIMIT_HIGH);
+    saveAngle();
+    sendAngle();
+  }
+}
+
+void onWsEvent(WStype_t type, uint8_t* payload, size_t length) {
+  switch (type) {
+    case WStype_CONNECTED:
+      Serial.println("Server connected");
+      sendAngle();
+      break;
+    case WStype_DISCONNECTED:
+      Serial.println("Server disconnected");
+      break;
+    case WStype_TEXT: {
+      String c;
+      c.reserve(length);
+      for (size_t i = 0; i < length; i++) c += (char)payload[i];
+      c.trim();
+      handleCommand(c);
+      break;
+    }
+    default:
+      break;
+  }
 }
 
 void setup() {
@@ -89,34 +140,55 @@ void setup() {
   if (isnan(angle) || angle < LIMIT_LOW || angle > LIMIT_HIGH) angle = 0;   // blank or garbage flash
   savedAngle = angle;
   Serial.print("Restored angle: "); Serial.println(angle);
+
   for (int p : {RUN, LEFT, RIGHT}) { digitalWrite(p, HIGH); pinMode(p, OUTPUT); }
-  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
+
   Wire.begin(4, 5);
+  Wire.setClock(400000);
   Serial.print("MPU status: "); Serial.println(mpu.begin());   // 0 = OK
   delay(2000);
   mpu.calcOffsets(true, false);                  // gyro only, keep it still
   lastUs = micros();
   stopTime = millis();
-  Blynk.virtualWrite(V6, angle);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);            // lower latency
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.print("Wi-Fi");
+  unsigned long t = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t < 30000) { delay(250); Serial.print("."); }
+  Serial.println(WiFi.status() == WL_CONNECTED ? " OK" : " not connected yet, will keep trying");
+
+  wsPath = String("/?key=") + ESP_KEY;
+  ws.begin(SERVER_HOST, SERVER_PORT, wsPath.c_str());
+  ws.onEvent(onWsEvent);
+  ws.setReconnectInterval(2000);
+  ws.enableHeartbeat(15000, 3000, 2);            // ping the server; reconnect if it goes silent
 }
 
 void loop() {
-  Blynk.run();
+  ws.loop();
   track();
+
+  // Limit stop: only while actively driving toward the limit
   if (dir != 0 && measuring) {
     int angleDir = dir * CW_SIGN;
     if ((angleDir > 0 && angle >= LIMIT_HIGH) ||
         (angleDir < 0 && angle <= LIMIT_LOW)) {
       move(0);
-      Blynk.virtualWrite(V6, constrain(angle, LIMIT_LOW, LIMIT_HIGH));
+      sendAngle();
     }
   }
+
   // Finished: stopped and coast window over -> freeze and send final value
-if (measuring && dir == 0 && millis() - stopTime > COAST_MS) {
-  measuring = false;
-  Blynk.virtualWrite(V6, angle);
-  saveAngle();                     // <-- add
-}
+  if (measuring && dir == 0 && millis() - stopTime > COAST_MS) {
+    measuring = false;
+    sendAngle();
+    saveAngle();
+  }
+
   // Idle: angle is frozen. Just refine gyro bias in the background.
   if (!measuring && millis() - stopTime > 2000) {
     float rate = mpu.getGyroZ();
@@ -131,11 +203,16 @@ if (measuring && dir == 0 && millis() - stopTime > COAST_MS) {
   }
 
   // Live updates only while measuring
-  if (measuring && millis() - lastSend >= 100) {
+  if (measuring && millis() - lastSend >= SEND_MS) {
     lastSend = millis();
-    Blynk.virtualWrite(V6, angle);
+    sendAngle();
   }
 
-  // Safety
-  if (dir != 0 && (!Blynk.connected() || millis() - runStart > 90000)) move(0);
+  // Safety: stop if the server link drops, a held button stops reporting, or a move runs too long
+  if (dir != 0) {
+    bool lostLink  = !ws.isConnected();
+    bool holdLapse = (runMode == MODE_HOLD) && ((long)(millis() - holdUntil) > 0);
+    bool tooLong   = millis() - runStart > MAX_RUN_MS;
+    if (lostLink || holdLapse || tooLong) move(0);
+  }
 }
