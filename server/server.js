@@ -1,8 +1,9 @@
 // Antenna rotor relay: serves the web page and passes messages between
 // the browsers and the ESP8266 over WebSockets.
 //
-//   browser -> server -> ESP : hold:cw  hold:ccw  stop  home  set:<deg>
+//   browser -> server -> ESP : hold:cw  hold:ccw  stop  home  goto:<deg>  set:<deg>
 //   ESP -> server -> browser : a:<angle>
+//                              g:run:<target>  g:done:<angle>  g:miss:<angle>  g:fail:<why>  g:cancel
 //   server -> browser        : esp:1  esp:0  err:busy
 
 const http = require('http');
@@ -14,6 +15,7 @@ const PORT     = process.env.PORT || 80;
 const USER_KEY = process.env.USER_KEY || 'change-me';       // for people
 const ESP_KEY  = process.env.ESP_KEY  || 'change-me-too';   // for the rotor
 const LOCK_MS  = 1500;   // one person drives at a time; lock lasts this long after their last command
+const GOAL_LOCK_MS = 120000;   // a go-to keeps the lock until the ESP reports it has finished
 
 const server = http.createServer((req, res) => {
   const url = req.url.split('?')[0];
@@ -34,11 +36,13 @@ let esp = null;                 // the rotor's socket
 let lastAngle = 'a:0.0';        // so new visitors see a value immediately
 let controller = null;          // browser currently allowed to drive
 let controllerUntil = 0;
+let goalLock = false;           // true while the controller's go-to is running
 
 const open = s => s && s.readyState === 1;
 const browsers = () => [...wss.clients].filter(c => c.role === 'browser' && open(c));
 const toBrowsers = msg => browsers().forEach(c => c.send(msg));
-const CMD = /^(hold:(cw|ccw)|stop|home|set:-?\d+(\.\d+)?)$/;
+const CMD = /^(hold:(cw|ccw)|stop|home|goto:-?\d+(\.\d+)?|set:-?\d+(\.\d+)?)$/;
+const GOAL_END = /^g:(done|miss|fail|cancel)/;
 
 wss.on('connection', (sock, req) => {
   req.socket.setNoDelay(true);                    // send small messages immediately
@@ -56,9 +60,16 @@ wss.on('connection', (sock, req) => {
     sock.on('message', data => {
       const m = data.toString();
       if (m.startsWith('a:')) { lastAngle = m; toBrowsers(m); }
+      else if (m.startsWith('g:')) {              // go-to progress: pass it on, free the lock when it ends
+        toBrowsers(m);
+        if (goalLock && GOAL_END.test(m)) { goalLock = false; controllerUntil = Date.now() + 500; }
+      }
     });
     sock.on('close', () => {
-      if (esp === sock) { esp = null; console.log('rotor disconnected'); toBrowsers('esp:0'); }
+      if (esp === sock) {
+        esp = null; goalLock = false; controllerUntil = 0;
+        console.log('rotor disconnected'); toBrowsers('esp:0');
+      }
     });
 
   } else if (key === USER_KEY) {
@@ -75,10 +86,13 @@ wss.on('connection', (sock, req) => {
           sock.send('err:busy');
           return;
         }
+        const isGoal = m.startsWith('goto:') || m === 'home';
         controller = sock;
-        controllerUntil = now + LOCK_MS;
+        goalLock = isGoal;
+        controllerUntil = now + (isGoal ? GOAL_LOCK_MS : LOCK_MS);
       }
-      if (open(esp)) esp.send(m); else sock.send('esp:0');
+      if (open(esp)) esp.send(m);
+      else { goalLock = false; controllerUntil = 0; sock.send('esp:0'); }
     });
     sock.on('close', () => {
       if (controller === sock) { controller = null; if (open(esp)) esp.send('stop'); }

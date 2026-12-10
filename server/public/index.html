@@ -686,6 +686,7 @@ svg.leaflet-image-layer.leaflet-interactive path {
   .ctl .alt { background: #3b4a5a; }
   .ctl button:active { filter: brightness(1.3); }
   #ctlmsg { min-height: 1em; color: #b3261e; }
+  #goalmsg { min-height: 1em; margin-top: 6px; color: #1b6ec2; }
   .ok { color: #0b6e4f; } .bad { color: #b3261e; }
 </style>
 </head>
@@ -701,9 +702,14 @@ svg.leaflet-image-layer.leaflet-interactive path {
     <button id="home" class="full alt">Return to 0&deg;</button>
   </div>
   <div style="display:flex;gap:6px">
-    <input id="head" type="number" step="0.1" placeholder="Set heading (deg)">
+    <input id="head" type="number" step="0.1" placeholder="Antenna points at (deg)">
     <button id="setHead" style="margin:2px 0 0;width:70px">Set</button>
   </div>
+  <div style="display:flex;gap:6px;margin-top:6px">
+    <input id="goto" type="number" step="0.1" min="0" max="360" placeholder="Go to bearing (deg)">
+    <button id="gotoBtn" style="margin:2px 0 0;width:70px">Go</button>
+  </div>
+  <div id="goalmsg"></div>
   <div id="ctlmsg"></div>
   <label>Password<input id="key" type="password" autocomplete="off"></label>
   <label>North offset (deg)<input id="offset" type="number" value="0" step="0.1"></label>
@@ -741,6 +747,7 @@ L.control.layers({ 'Esri streets': streets, 'Esri satellite': satellite },
 const base = L.circleMarker(origin, { radius: 7, color: '#0b6e4f', fillOpacity: 1 }).addTo(map);
 const beam = L.polyline([origin, origin], { color: '#d1342f', weight: 4 }).addTo(map);
 const tip  = L.circleMarker(origin, { radius: 5, color: '#d1342f', fillOpacity: 1 }).addTo(map);
+const targetLine = L.polyline([origin, origin], { color: '#1b6ec2', weight: 3, dashArray: '6 8' });
 
 function destination([lat, lon], bearingDeg, km) {
   const R = 6371, d = km / R, b = bearingDeg * Math.PI / 180;
@@ -759,6 +766,11 @@ function draw(angle) {
   tip.setLatLng(end);
   $('bearing').textContent = bearing.toFixed(1) + '\u00b0';
 }
+
+// Bearing = rotor angle + north offset. These convert between the two.
+const norm360   = x => ((x % 360) + 360) % 360;
+const bearingOf = angle   => norm360(angle + (parseFloat($('offset').value) || 0));
+const angleOf   = bearing => Math.min(norm360(bearing - (parseFloat($('offset').value) || 0)), 359.9);
 
 function setOrigin(ll) {
   origin = ll;
@@ -798,10 +810,11 @@ function connect() {
       if (!isNaN(v)) { lastAngle = v; draw(v); }
     } else if (m === 'esp:1') { espOnline = true; showStatus(); }
     else if (m === 'esp:0') { espOnline = false; showStatus(); }
+    else if (m.startsWith('g:')) handleGoal(m.slice(2));
     else if (m === 'err:busy') { $('ctlmsg').textContent = 'Someone else is driving.'; releaseHold(false); }
   };
   ws.onclose = ev => {
-    ws = null; espOnline = false; releaseHold(false);
+    ws = null; espOnline = false; releaseHold(false); hideTarget(); setGoal('');
     if (ev.code === 4001) { setStatus('Wrong password.', false); return; }
     setStatus('Disconnected, retrying...', false);
     retry = setTimeout(connect, 2000);
@@ -812,6 +825,38 @@ function send(m) {
   if (ws && ws.readyState === 1) { ws.send(m); return true; }
   $('ctlmsg').textContent = 'Not connected.';
   return false;
+}
+
+// ---- Go to a bearing ----
+function showTarget(bearing) {
+  const end = destination(origin, bearing, parseFloat($('len').value) || 100);
+  targetLine.setLatLngs([origin, end]);
+  targetLine.addTo(map);
+}
+function hideTarget() { map.removeLayer(targetLine); }
+function setGoal(text) { $('goalmsg').textContent = text; }
+
+// Reusable: any other code (for example a future "home onto a signal" routine) can call this.
+function goToBearing(bearing) {
+  if (isNaN(bearing)) return false;
+  const b = norm360(bearing);
+  if (!send('goto:' + angleOf(b).toFixed(1))) return false;
+  showTarget(b);
+  setGoal('Going to ' + b.toFixed(1) + '\u00b0...');
+  return true;
+}
+
+// Progress messages from the rotor: run / done / miss / fail / cancel
+function handleGoal(s) {
+  const parts = s.split(':');
+  const kind = parts[0], val = parts[1];
+  const shown = () => bearingOf(parseFloat(val)).toFixed(1) + '\u00b0';
+  if (kind === 'run')         { showTarget(bearingOf(parseFloat(val))); setGoal('Going to ' + shown() + '...'); }
+  else if (kind === 'done')   { hideTarget(); setGoal('Reached ' + shown()); }
+  else if (kind === 'miss')   { hideTarget(); setGoal('Stopped at ' + shown() + ' (not within tolerance)'); }
+  else if (kind === 'cancel') { hideTarget(); setGoal('Go-to cancelled'); }
+  else if (kind === 'fail')   { hideTarget(); setGoal('Could not go there: ' +
+      ({ limit: 'travel limit', link: 'connection lost', timeout: 'took too long' }[val] || val)); }
 }
 
 // ---- Controls ----
@@ -845,8 +890,10 @@ $('stop').onclick = () => { releaseHold(false); send('stop'); };
 $('home').onclick = () => send('home');
 $('setHead').onclick = () => {
   const v = parseFloat($('head').value);
-  if (!isNaN(v)) send('set:' + v);
+  if (!isNaN(v)) send('set:' + angleOf(v).toFixed(1));   // "the antenna points at bearing v right now"
 };
+$('gotoBtn').onclick = () => goToBearing(parseFloat($('goto').value));
+$('goto').addEventListener('keydown', e => { if (e.key === 'Enter') goToBearing(parseFloat($('goto').value)); });
 
 $('save').onclick = () => {
   for (const k of ['key', 'offset', 'len']) store.set(k, $(k).value);
