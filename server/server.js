@@ -2,8 +2,11 @@
 // the browsers and the ESP8266 over WebSockets.
 //
 //   browser -> server -> ESP : hold:cw  hold:ccw  stop  home  goto:<deg>  set:<deg>
+//                              freq:<Hz>  bw:<Hz>  meas:1  meas:0        (receiver; no driving lock)
 //   ESP -> server -> browser : a:<angle>
 //                              g:run:<target>  g:done:<angle>  g:miss:<angle>  g:fail:<why>  g:cancel
+//                              d:link:0|1  d:idn:<text>  d:freq:<Hz>  d:bw:<Hz>  d:meas:0|1  d:err:<text>
+//                              m:<angle>,<level>                          (one reading per second)
 //   server -> browser        : esp:1  esp:0  err:busy
 
 const http = require('http');
@@ -41,7 +44,11 @@ let goalLock = false;           // true while the controller's go-to is running
 const open = s => s && s.readyState === 1;
 const browsers = () => [...wss.clients].filter(c => c.role === 'browser' && open(c));
 const toBrowsers = msg => browsers().forEach(c => c.send(msg));
-const CMD = /^(hold:(cw|ccw)|stop|home|goto:-?\d+(\.\d+)?|set:-?\d+(\.\d+)?)$/;
+const CMD = /^(hold:(cw|ccw)|stop|home|goto:-?\d+(\.\d+)?|set:-?\d+(\.\d+)?|freq:\d{1,10}|bw:\d{1,9}|meas:[01])$/;
+const RX_CMD = /^(freq:|bw:|meas:)/;            // receiver settings: anyone may send these, no driving lock
+const D_KEY = /^d:([a-z]+):?/;                  // d:freq:..., d:idn:... -> remember the latest of each kind
+const dState = new Map();                       // latest d: message per kind, replayed to new visitors
+let lastReading = null;                         // latest m: message
 const GOAL_END = /^g:(done|miss|fail|cancel)/;
 
 wss.on('connection', (sock, req) => {
@@ -60,6 +67,12 @@ wss.on('connection', (sock, req) => {
     sock.on('message', data => {
       const m = data.toString();
       if (m.startsWith('a:')) { lastAngle = m; toBrowsers(m); }
+      else if (m.startsWith('d:')) {              // receiver status
+        const k = D_KEY.exec(m);
+        if (k && k[1] !== 'err') dState.set(k[1], m);
+        toBrowsers(m);
+      }
+      else if (m.startsWith('m:')) { lastReading = m; toBrowsers(m); }
       else if (m.startsWith('g:')) {              // go-to progress: pass it on, free the lock when it ends
         toBrowsers(m);
         if (goalLock && GOAL_END.test(m)) { goalLock = false; controllerUntil = Date.now() + 500; }
@@ -67,7 +80,7 @@ wss.on('connection', (sock, req) => {
     });
     sock.on('close', () => {
       if (esp === sock) {
-        esp = null; goalLock = false; controllerUntil = 0;
+        esp = null; goalLock = false; controllerUntil = 0; dState.clear(); lastReading = null;
         console.log('rotor disconnected'); toBrowsers('esp:0');
       }
     });
@@ -77,10 +90,16 @@ wss.on('connection', (sock, req) => {
     console.log('browser connected (' + browsers().length + ' total)');
     sock.send(open(esp) ? 'esp:1' : 'esp:0');
     sock.send(lastAngle);
+    for (const m of dState.values()) sock.send(m);
+    if (lastReading) sock.send(lastReading);
     sock.on('message', data => {
       const m = data.toString();
       if (!CMD.test(m)) return;
       const now = Date.now();
+      if (RX_CMD.test(m)) {                       // receiver settings never touch the driving lock
+        if (open(esp)) esp.send(m); else sock.send('esp:0');
+        return;
+      }
       if (m !== 'stop') {                         // anyone may stop; only one may drive
         if (controller && controller !== sock && open(controller) && now < controllerUntil) {
           sock.send('err:busy');

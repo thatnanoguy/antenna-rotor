@@ -688,6 +688,18 @@ svg.leaflet-image-layer.leaflet-interactive path {
   #ctlmsg { min-height: 1em; color: #b3261e; }
   #goalmsg { min-height: 1em; margin-top: 6px; color: #1b6ec2; }
   .ok { color: #0b6e4f; } .bad { color: #b3261e; }
+  .rx { margin-top: 10px; padding-top: 8px; border-top: 1px solid #dde2e8; }
+  .rx h4 { margin: 0 0 4px; font-size: 13px; }
+  .row { display: flex; gap: 6px; }
+  .row button { margin: 2px 0 0; width: 70px; }
+  #rxlink { color: #5b6673; word-break: break-word; }
+  #level { font-size: 30px; font-weight: 700; line-height: 1.1; margin-top: 8px; }
+  #level small { font-size: 13px; font-weight: 400; color: #5b6673; }
+  #rxat { color: #5b6673; min-height: 1em; }
+  #spark { width: 100%; height: 40px; display: block; margin-top: 4px; }
+  #spark polyline { fill: none; stroke: #1b6ec2; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+  #rxmsg { min-height: 1em; color: #b3261e; }
+  #measBtn.on { background: #b3261e; }
 </style>
 </head>
 <body>
@@ -711,6 +723,24 @@ svg.leaflet-image-layer.leaflet-interactive path {
   </div>
   <div id="goalmsg"></div>
   <div id="ctlmsg"></div>
+  <div class="rx">
+    <h4>Receiver (DDF007)</h4>
+    <div id="rxlink">Waiting for the rotor...</div>
+    <div class="row">
+      <input id="freq" type="number" step="any" min="0" placeholder="Frequency (MHz)">
+      <button id="freqBtn">Set</button>
+    </div>
+    <div class="row">
+      <input id="bw" type="number" step="any" min="0" placeholder="Bandwidth (kHz)">
+      <button id="bwBtn">Set</button>
+    </div>
+    <div id="rxcur" style="color:#5b6673"></div>
+    <button id="measBtn">Start measuring</button>
+    <div id="level">-- <small>dB&micro;V</small></div>
+    <div id="rxat"></div>
+    <svg id="spark" viewBox="0 0 120 40" preserveAspectRatio="none"><polyline id="sparkline" points=""/></svg>
+    <div id="rxmsg"></div>
+  </div>
   <label>Password<input id="key" type="password" autocomplete="off"></label>
   <label>North offset (deg)<input id="offset" type="number" value="0" step="0.1"></label>
   <label>Line length (km)<input id="len" type="number" value="100" min="1"></label>
@@ -808,13 +838,15 @@ function connect() {
     if (m.startsWith('a:')) {
       const v = parseFloat(m.slice(2));
       if (!isNaN(v)) { lastAngle = v; draw(v); }
-    } else if (m === 'esp:1') { espOnline = true; showStatus(); }
-    else if (m === 'esp:0') { espOnline = false; showStatus(); }
+    } else if (m === 'esp:1') { espOnline = true; showStatus(); showReceiver(); }
+    else if (m === 'esp:0') { espOnline = false; showStatus(); resetReceiver(); }
+    else if (m.startsWith('d:')) handleReceiver(m.slice(2));
+    else if (m.startsWith('m:')) handleReading(m.slice(2));
     else if (m.startsWith('g:')) handleGoal(m.slice(2));
     else if (m === 'err:busy') { $('ctlmsg').textContent = 'Someone else is driving.'; releaseHold(false); }
   };
   ws.onclose = ev => {
-    ws = null; espOnline = false; releaseHold(false); hideTarget(); setGoal('');
+    ws = null; espOnline = false; releaseHold(false); hideTarget(); setGoal(''); resetReceiver();
     if (ev.code === 4001) { setStatus('Wrong password.', false); return; }
     setStatus('Disconnected, retrying...', false);
     retry = setTimeout(connect, 2000);
@@ -894,6 +926,56 @@ $('setHead').onclick = () => {
 };
 $('gotoBtn').onclick = () => goToBearing(parseFloat($('goto').value));
 $('goto').addEventListener('keydown', e => { if (e.key === 'Enter') goToBearing(parseFloat($('goto').value)); });
+
+// ---- Receiver (DDF007) ----
+let rxLink = false, rxMeas = false, rxFreq = null, rxBw = null, rxIdn = '';
+const readings = [];                       // last 60 levels, for the little graph
+const trimZeros = t => t.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');   // "100.000" -> "100", "12.500" -> "12.5"
+const fmtMHz = hz => trimZeros((hz / 1e6).toFixed(6));
+const fmtKHz = hz => trimZeros((hz / 1e3).toFixed(3));
+function showReceiver() {
+  $('rxlink').textContent = !espOnline ? 'Rotor offline'
+    : rxLink ? 'Connected: ' + (rxIdn || 'receiver') : 'Receiver not connected (retrying)';
+  $('rxlink').className = rxLink && espOnline ? 'ok' : 'bad';
+  $('rxcur').textContent = (rxFreq ? 'Tuned to ' + fmtMHz(rxFreq) + ' MHz' : '') +
+                           (rxBw ? ', bandwidth ' + fmtKHz(rxBw) + ' kHz' : '');
+  $('measBtn').textContent = rxMeas ? 'Stop measuring' : 'Start measuring';
+  $('measBtn').classList.toggle('on', rxMeas);
+}
+function drawSpark() {
+  if (readings.length < 2) { $('sparkline').setAttribute('points', ''); return; }
+  const lo = Math.min(...readings), hi = Math.max(...readings), span = Math.max(hi - lo, 6);
+  const pts = readings.map((v, i) =>
+    (i * 120 / 59).toFixed(1) + ',' + (38 - (v - lo) / span * 36).toFixed(1));
+  $('sparkline').setAttribute('points', pts.join(' '));
+}
+function handleReceiver(s) {               // "d:" messages, s is what follows "d:"
+  const i = s.indexOf(':'), kind = i < 0 ? s : s.slice(0, i), val = i < 0 ? '' : s.slice(i + 1);
+  if (kind === 'link') { rxLink = val === '1'; if (!rxLink) { rxIdn = ''; } }
+  else if (kind === 'idn') rxIdn = val;
+  else if (kind === 'freq') { rxFreq = parseFloat(val); if (document.activeElement !== $('freq')) $('freq').value = fmtMHz(rxFreq); }
+  else if (kind === 'bw')   { rxBw = parseFloat(val);   if (document.activeElement !== $('bw'))   $('bw').value = fmtKHz(rxBw); }
+  else if (kind === 'meas') rxMeas = val === '1';
+  else if (kind === 'err')  { $('rxmsg').textContent = val; clearTimeout(handleReceiver.t);
+                              handleReceiver.t = setTimeout(() => { $('rxmsg').textContent = ''; }, 8000); }
+  showReceiver();
+}
+function handleReading(s) {                // "m:" messages: "<angle>,<level>"
+  const [a, l] = s.split(',').map(parseFloat);
+  if (isNaN(a) || isNaN(l)) return;
+  $('level').firstChild.nodeValue = l.toFixed(1) + ' ';
+  $('rxat').textContent = 'at ' + bearingOf(a).toFixed(1) + '\u00b0, ' + new Date().toLocaleTimeString();
+  readings.push(l); if (readings.length > 60) readings.shift();
+  drawSpark();
+}
+function sendFreq() { const v = parseFloat($('freq').value); if (v > 0) send('freq:' + Math.round(v * 1e6)); }
+function sendBw()   { const v = parseFloat($('bw').value);   if (v > 0) send('bw:'   + Math.round(v * 1e3)); }
+$('freqBtn').onclick = sendFreq;
+$('bwBtn').onclick = sendBw;
+$('freq').addEventListener('keydown', e => { if (e.key === 'Enter') sendFreq(); });
+$('bw').addEventListener('keydown', e => { if (e.key === 'Enter') sendBw(); });
+$('measBtn').onclick = () => send(rxMeas ? 'meas:0' : 'meas:1');
+function resetReceiver() { rxLink = false; rxMeas = false; rxIdn = ''; showReceiver(); }
 
 $('save').onclick = () => {
   for (const k of ['key', 'offset', 'len']) store.set(k, $(k).value);
