@@ -1,11 +1,12 @@
 // Antenna rotor relay: serves the web page and passes messages between
 // the browsers and the ESP8266 over WebSockets.
 //
-//   browser -> server -> ESP : hold:cw  hold:ccw  stop  home  goto:<deg>  set:<deg>
+//   browser -> server -> ESP : hold:cw  hold:ccw  stop  home  goto:<deg>  set:<deg>  df:sweep
 //                              freq:<Hz>  bw:<Hz>  meas:1  meas:0        (receiver; no driving lock)
 //   ESP -> server -> browser : a:<angle>
 //                              g:run:<target>  g:done:<angle>  g:miss:<angle>  g:fail:<why>  g:cancel
 //                              d:link:0|1  d:idn:<text>  d:freq:<Hz>  d:bw:<Hz>  d:meas:0|1  d:err:<text>
+//                              s:home s:run s:peak:<a>,<l> s:done:<a>,<l> s:fail:<why> s:cancel   (signal sweep)
 //                              m:<angle>,<level>                          (one reading per second)
 //   server -> browser        : esp:1  esp:0  err:busy
 
@@ -18,6 +19,7 @@ const PORT     = process.env.PORT || 80;
 const USER_KEY = process.env.USER_KEY || 'change-me';       // for people
 const ESP_KEY  = process.env.ESP_KEY  || 'change-me-too';   // for the rotor
 const LOCK_MS  = 1500;   // one person drives at a time; lock lasts this long after their last command
+const SWEEP_LOCK_MS = 300000;  // a signal sweep (home + sweep + go to peak) can take a few minutes
 const GOAL_LOCK_MS = 120000;   // a go-to keeps the lock until the ESP reports it has finished
 
 const server = http.createServer((req, res) => {
@@ -44,12 +46,12 @@ let goalLock = false;           // true while the controller's go-to is running
 const open = s => s && s.readyState === 1;
 const browsers = () => [...wss.clients].filter(c => c.role === 'browser' && open(c));
 const toBrowsers = msg => browsers().forEach(c => c.send(msg));
-const CMD = /^(hold:(cw|ccw)|stop|home|goto:-?\d+(\.\d+)?|set:-?\d+(\.\d+)?|freq:\d{1,10}|bw:\d{1,9}|meas:[01])$/;
+const CMD = /^(hold:(cw|ccw)|stop|home|goto:-?\d+(\.\d+)?|set:-?\d+(\.\d+)?|freq:\d{1,10}|bw:\d{1,9}|meas:[01]|df:sweep)$/;
 const RX_CMD = /^(freq:|bw:|meas:)/;            // receiver settings: anyone may send these, no driving lock
 const D_KEY = /^d:([a-z]+):?/;                  // d:freq:..., d:idn:... -> remember the latest of each kind
 const dState = new Map();                       // latest d: message per kind, replayed to new visitors
 let lastReading = null;                         // latest m: message
-const GOAL_END = /^g:(done|miss|fail|cancel)/;
+const GOAL_END = /^(g:(done|miss|fail|cancel)|s:(done|fail|cancel))/;   // go-to or sweep finished
 
 wss.on('connection', (sock, req) => {
   req.socket.setNoDelay(true);                    // send small messages immediately
@@ -73,7 +75,7 @@ wss.on('connection', (sock, req) => {
         toBrowsers(m);
       }
       else if (m.startsWith('m:')) { lastReading = m; toBrowsers(m); }
-      else if (m.startsWith('g:')) {              // go-to progress: pass it on, free the lock when it ends
+      else if (m.startsWith('g:') || m.startsWith('s:')) {   // go-to / sweep progress: pass it on, free the lock when it ends
         toBrowsers(m);
         if (goalLock && GOAL_END.test(m)) { goalLock = false; controllerUntil = Date.now() + 500; }
       }
@@ -105,10 +107,10 @@ wss.on('connection', (sock, req) => {
           sock.send('err:busy');
           return;
         }
-        const isGoal = m.startsWith('goto:') || m === 'home';
+        const isGoal = m.startsWith('goto:') || m === 'home' || m === 'df:sweep';
         controller = sock;
         goalLock = isGoal;
-        controllerUntil = now + (isGoal ? GOAL_LOCK_MS : LOCK_MS);
+        controllerUntil = now + (m === 'df:sweep' ? SWEEP_LOCK_MS : isGoal ? GOAL_LOCK_MS : LOCK_MS);
       }
       if (open(esp)) esp.send(m);
       else { goalLock = false; controllerUntil = 0; sock.send('esp:0'); }

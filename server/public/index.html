@@ -695,11 +695,23 @@ svg.leaflet-image-layer.leaflet-interactive path {
   #rxlink { color: #5b6673; word-break: break-word; }
   #level { font-size: 30px; font-weight: 700; line-height: 1.1; margin-top: 8px; }
   #level small { font-size: 13px; font-weight: 400; color: #5b6673; }
+  #levels { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+  #level2 { font-size: 15px; color: #5b6673; white-space: nowrap; }
   #rxat { color: #5b6673; min-height: 1em; }
   #spark { width: 100%; height: 40px; display: block; margin-top: 4px; }
   #spark polyline { fill: none; stroke: #1b6ec2; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
   #rxmsg { min-height: 1em; color: #b3261e; }
   #measBtn.on { background: #b3261e; }
+  #swmsg { min-height: 1em; margin-top: 6px; color: #1b6ec2; }
+  #swplot { width: 100%; height: 110px; display: block; margin-top: 4px; touch-action: none; }
+  #swplot .ax { stroke: #c3cad2; stroke-width: 1; }
+  #swplot .tx { fill: #5b6673; font-size: 8px; }
+  #swplot .ln { fill: none; stroke: #1b6ec2; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  #swplot .pk { fill: #d1342f; stroke: #fff; stroke-width: 2; }
+  #swplot .pkl { stroke: #d1342f; stroke-width: 1; stroke-dasharray: 3 3; }
+  #swplot .cur { stroke: #5b6673; stroke-width: 1; }
+  #swhover { min-height: 1em; color: #5b6673; }
+  #swbtns { display: flex; gap: 6px; } #swbtns button { margin-top: 6px; }
 </style>
 </head>
 <body>
@@ -736,10 +748,14 @@ svg.leaflet-image-layer.leaflet-interactive path {
     </div>
     <div id="rxcur" style="color:#5b6673"></div>
     <button id="measBtn">Start measuring</button>
-    <div id="level">-- <small>dB&micro;V</small></div>
+    <div id="levels"><div id="level">-- <small>dBm</small></div><div id="level2">-- dB&micro;V</div></div>
     <div id="rxat"></div>
     <svg id="spark" viewBox="0 0 120 40" preserveAspectRatio="none"><polyline id="sparkline" points=""/></svg>
     <div id="rxmsg"></div>
+    <div id="swbtns"><button id="sweepBtn" class="alt" style="background:#3b4a5a">Sweep for signal</button><button id="csvBtn" style="background:#3b4a5a;width:80px" title="Save the sweep readings as a CSV file">CSV</button></div>
+    <div id="swmsg"></div>
+    <svg id="swplot" viewBox="0 0 220 110" role="img" aria-label="Signal level against rotor angle during a sweep"></svg>
+    <div id="swhover"></div>
   </div>
   <label>Password<input id="key" type="password" autocomplete="off"></label>
   <label>North offset (deg)<input id="offset" type="number" value="0" step="0.1"></label>
@@ -843,6 +859,7 @@ function connect() {
     else if (m.startsWith('d:')) handleReceiver(m.slice(2));
     else if (m.startsWith('m:')) handleReading(m.slice(2));
     else if (m.startsWith('g:')) handleGoal(m.slice(2));
+    else if (m.startsWith('s:')) handleSweep(m.slice(2));
     else if (m === 'err:busy') { $('ctlmsg').textContent = 'Someone else is driving.'; releaseHold(false); }
   };
   ws.onclose = ev => {
@@ -929,6 +946,7 @@ $('goto').addEventListener('keydown', e => { if (e.key === 'Enter') goToBearing(
 
 // ---- Receiver (DDF007) ----
 let rxLink = false, rxMeas = false, rxFreq = null, rxBw = null, rxIdn = '';
+const DBUV_TO_DBM = 107;                   // 50 ohm system: dBm = dBuV - 107
 const readings = [];                       // last 60 levels, for the little graph
 const trimZeros = t => t.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');   // "100.000" -> "100", "12.500" -> "12.5"
 const fmtMHz = hz => trimZeros((hz / 1e6).toFixed(6));
@@ -963,9 +981,11 @@ function handleReceiver(s) {               // "d:" messages, s is what follows "
 function handleReading(s) {                // "m:" messages: "<angle>,<level>"
   const [a, l] = s.split(',').map(parseFloat);
   if (isNaN(a) || isNaN(l)) return;
-  $('level').firstChild.nodeValue = l.toFixed(1) + ' ';
+  $('level').firstChild.nodeValue = (l - DBUV_TO_DBM).toFixed(1) + ' ';   // main reading, dBm
+  $('level2').textContent = l.toFixed(1) + ' dB\u00b5V';                  // receiver's own unit, beside it
   $('rxat').textContent = 'at ' + bearingOf(a).toFixed(1) + '\u00b0, ' + new Date().toLocaleTimeString();
   readings.push(l); if (readings.length > 60) readings.shift();
+  if (sweepState === 'run') { sweepPts.push({ a, l }); drawSweep(); }
   drawSpark();
 }
 function sendFreq() { const v = parseFloat($('freq').value); if (v > 0) send('freq:' + Math.round(v * 1e6)); }
@@ -974,8 +994,92 @@ $('freqBtn').onclick = sendFreq;
 $('bwBtn').onclick = sendBw;
 $('freq').addEventListener('keydown', e => { if (e.key === 'Enter') sendFreq(); });
 $('bw').addEventListener('keydown', e => { if (e.key === 'Enter') sendBw(); });
+
+// ---- Signal sweep: 0 -> 359.9 while measuring, then go to the strongest angle ----
+let sweepState = 'idle';                   // idle | home | run | go
+let sweepPts = [], sweepPeak = null;       // points {a: rotor angle, l: dBuV}; peak {a, l}
+const toDbm = l => l - DBUV_TO_DBM;
+const NS = 'http://www.w3.org/2000/svg';
+function svgEl(name, attrs, text) {
+  const e = document.createElementNS(NS, name);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function drawSweep(hoverIdx) {
+  const svg = $('swplot'); svg.replaceChildren();
+  const X0 = 28, X1 = 214, Y0 = 8, Y1 = 90;           // plot area inside the 220 x 110 box
+  svg.appendChild(svgEl('line', { class: 'ax', x1: X0, y1: Y1, x2: X1, y2: Y1 }));
+  svg.appendChild(svgEl('line', { class: 'ax', x1: X0, y1: Y0, x2: X0, y2: Y1 }));
+  for (const a of [0, 90, 180, 270, 360]) {
+    const x = X0 + a / 360 * (X1 - X0);
+    svg.appendChild(svgEl('text', { class: 'tx', x, y: 101, 'text-anchor': 'middle' }, a));
+  }
+  svg.appendChild(svgEl('text', { class: 'tx', x: (X0 + X1) / 2, y: 109, 'text-anchor': 'middle' }, 'rotor angle (deg)'));
+  if (!sweepPts.length) return;
+  const ls = sweepPts.map(p => toDbm(p.l));
+  let lo = Math.min(...ls), hi = Math.max(...ls); if (hi - lo < 6) { const c = (hi + lo) / 2; lo = c - 3; hi = c + 3; }
+  const px = a => X0 + Math.min(a, 360) / 360 * (X1 - X0);
+  const py = v => Y1 - (v - lo) / (hi - lo) * (Y1 - Y0);
+  svg.appendChild(svgEl('text', { class: 'tx', x: X0 - 3, y: Y0 + 3, 'text-anchor': 'end' }, hi.toFixed(0)));
+  svg.appendChild(svgEl('text', { class: 'tx', x: X0 - 3, y: Y1, 'text-anchor': 'end' }, lo.toFixed(0)));
+  svg.appendChild(svgEl('text', { class: 'tx', x: 3, y: 50 }, 'dBm'));
+  svg.appendChild(svgEl('polyline', { class: 'ln', points: sweepPts.map(p => px(p.a).toFixed(1) + ',' + py(toDbm(p.l)).toFixed(1)).join(' ') }));
+  if (sweepPeak) {
+    const x = px(sweepPeak.a), y = py(toDbm(sweepPeak.l));
+    svg.appendChild(svgEl('line', { class: 'pkl', x1: x, y1: Y0, x2: x, y2: Y1 }));
+    svg.appendChild(svgEl('circle', { class: 'pk', cx: x, cy: y, r: 4.5 }));
+  }
+  if (hoverIdx !== undefined && sweepPts[hoverIdx]) {
+    const p = sweepPts[hoverIdx];
+    svg.appendChild(svgEl('line', { class: 'cur', x1: px(p.a), y1: Y0, x2: px(p.a), y2: Y1 }));
+    svg.appendChild(svgEl('circle', { class: 'pk', cx: px(p.a), cy: py(toDbm(p.l)), r: 3.5, style: 'fill:#1b6ec2' }));
+  }
+}
+$('swplot').addEventListener('pointermove', e => {          // hover: read any point off the curve
+  if (!sweepPts.length) return;
+  const r = $('swplot').getBoundingClientRect();
+  const a = ((e.clientX - r.left) / r.width * 220 - 28) / (214 - 28) * 360;
+  let best = 0; sweepPts.forEach((p, i) => { if (Math.abs(p.a - a) < Math.abs(sweepPts[best].a - a)) best = i; });
+  const p = sweepPts[best];
+  $('swhover').textContent = 'bearing ' + bearingOf(p.a).toFixed(1) + '\u00b0: ' + toDbm(p.l).toFixed(1) + ' dBm (' + p.l.toFixed(1) + ' dB\u00b5V)';
+  drawSweep(best);
+});
+$('swplot').addEventListener('pointerleave', () => { $('swhover').textContent = ''; drawSweep(); });
+
+function showSweepBtn() {
+  $('sweepBtn').textContent = sweepState === 'idle' ? 'Sweep for signal' : 'Cancel sweep';
+  $('sweepBtn').style.background = sweepState === 'idle' ? '#3b4a5a' : '#b3261e';
+}
+function setSweepMsg(t) { $('swmsg').textContent = t; }
+function handleSweep(s) {                  // "s:" messages from the rotor
+  const parts = s.split(':'), kind = parts[0], rest = parts.slice(1).join(':');
+  const [a, l] = rest.split(',').map(parseFloat);
+  if (kind === 'home')        { sweepState = 'home'; sweepPts = []; sweepPeak = null; drawSweep(); setSweepMsg('Returning to 0\u00b0...'); }
+  else if (kind === 'run')    { sweepState = 'run'; sweepPts = []; sweepPeak = null; setSweepMsg('Sweeping and measuring...'); }
+  else if (kind === 'peak')   { sweepState = 'go'; sweepPeak = { a, l }; drawSweep();
+                                setSweepMsg('Strongest at ' + bearingOf(a).toFixed(1) + '\u00b0 (' + toDbm(l).toFixed(1) + ' dBm). Going there...'); }
+  else if (kind === 'done')   { sweepState = 'idle'; setSweepMsg('Done: antenna at ' + bearingOf(a).toFixed(1) + '\u00b0, ' + toDbm(l).toFixed(1) + ' dBm'); }
+  else if (kind === 'cancel') { sweepState = 'idle'; setSweepMsg('Sweep cancelled'); }
+  else if (kind === 'fail')   { sweepState = 'idle'; setSweepMsg('Sweep failed: ' + ({
+      receiver: 'receiver not connected', link: 'connection lost', home: 'could not return to 0\u00b0', limit: 'at the travel limit',
+      stopped: 'rotor stopped early', fewreadings: 'too few readings', flat: 'no clear peak (signal flat or absent)', goto: 'could not go to the peak'
+    }[rest] || rest)); }
+  showSweepBtn();
+}
+$('sweepBtn').onclick = () => { if (sweepState === 'idle') send('df:sweep'); else { releaseHold(false); send('stop'); } };
+$('csvBtn').onclick = () => {                              // the sweep as a table: angle, bearing, level
+  if (!sweepPts.length) { setSweepMsg('No sweep data yet.'); return; }
+  const rows = ['rotor_angle_deg,bearing_deg,level_dBuV,level_dBm'].concat(sweepPts.map(p =>
+    [p.a.toFixed(1), bearingOf(p.a).toFixed(1), p.l.toFixed(1), toDbm(p.l).toFixed(1)].join(',')));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([rows.join('\n') + '\n'], { type: 'text/csv' }));
+  a.download = 'sweep.csv'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+drawSweep();
+
 $('measBtn').onclick = () => send(rxMeas ? 'meas:0' : 'meas:1');
-function resetReceiver() { rxLink = false; rxMeas = false; rxIdn = ''; showReceiver(); }
+function resetReceiver() { rxLink = false; rxMeas = false; rxIdn = ''; sweepState = 'idle'; if (typeof showSweepBtn === 'function') showSweepBtn(); showReceiver(); }
 
 $('save').onclick = () => {
   for (const k of ['key', 'offset', 'len']) store.set(k, $(k).value);
